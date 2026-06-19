@@ -1,0 +1,732 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no, viewport-fit=cover" />
+<title>KAVACH — Intelligent Blackbox</title>
+<style>
+  :root{
+    --ink:#e9ebee;
+    --dim:#8a9099;
+    --accent:#c7322a;
+    --line:rgba(255,255,255,0.08);
+  }
+  html,body{margin:0;height:100%;background:#050506;overflow:hidden;touch-action:none;
+    font-family:'Segoe UI',Arial,sans-serif;}
+  #c{position:fixed;inset:0;display:block;touch-action:none;cursor:grab;}
+  #c:active{cursor:grabbing;}
+
+  .hud{position:fixed;top:0;left:0;right:0;display:flex;justify-content:space-between;
+    align-items:flex-start;padding:22px 28px;pointer-events:none;
+    background:linear-gradient(to bottom, rgba(0,0,0,0.55), rgba(0,0,0,0));}
+  .brand{display:flex;flex-direction:column;gap:3px;}
+  .brand .name{font-size:20px;font-weight:800;letter-spacing:3px;color:var(--ink);}
+  .brand .name span{color:var(--accent);}
+  .brand .tag{font-size:11px;letter-spacing:2px;color:var(--dim);text-transform:uppercase;}
+  .specs{text-align:right;font-size:11px;color:var(--dim);letter-spacing:1px;line-height:1.6;}
+  .specs b{color:var(--ink);font-weight:600;}
+
+  .panel{position:fixed;bottom:0;left:0;right:0;display:flex;flex-direction:column;
+    align-items:center;gap:14px;padding:24px 0 28px;pointer-events:none;
+    background:linear-gradient(to top, rgba(0,0,0,0.6), rgba(0,0,0,0));}
+  .toggle{display:flex;gap:2px;background:rgba(255,255,255,0.05);border:1px solid var(--line);
+    border-radius:999px;padding:4px;pointer-events:all;backdrop-filter:blur(6px);}
+  .toggle button{appearance:none;border:none;background:transparent;color:var(--dim);
+    font-size:11.5px;letter-spacing:1.2px;text-transform:uppercase;font-weight:600;
+    padding:10px 18px;border-radius:999px;cursor:pointer;transition:all .25s ease;white-space:nowrap;}
+  .toggle button.active{background:var(--ink);color:#0a0a0b;}
+  .hint{font-size:10.5px;letter-spacing:1.5px;color:#555a61;text-transform:uppercase;pointer-events:none;}
+
+  .loading{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+    color:#555;font-size:12px;letter-spacing:2px;text-transform:uppercase;z-index:5;background:#050506;}
+</style>
+</head>
+<body>
+
+<canvas id="c"></canvas>
+<div class="loading" id="loading">Loading KAVACH model…</div>
+
+<div class="hud">
+  <div class="brand">
+    <div class="name">KAVA<span>CH</span></div>
+    <div class="tag">Digital Brain of Commercial Vehicles</div>
+  </div>
+  <div class="specs">
+    180 × 120 × 55 mm &nbsp;·&nbsp; <b>IP65</b> &nbsp;·&nbsp; Matte Black Automotive Grade<br>
+    <span id="modeLabel">STUDIO PRESENTATION</span>
+  </div>
+</div>
+
+<div class="panel">
+  <div class="toggle">
+    <button id="btnStudio" class="active">Studio View</button>
+    <button id="btnOpen">Open Internals</button>
+    <button id="btnCabin">Cabin Install</button>
+  </div>
+  <div class="hint">Drag to rotate &nbsp;·&nbsp; Pinch / Scroll to zoom</div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+(function(){
+"use strict";
+
+var canvas = document.getElementById('c');
+var renderer = new THREE.WebGLRenderer({canvas:canvas, antialias:true, alpha:false});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio||1, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.outputEncoding = THREE.sRGBEncoding;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+
+var scene = new THREE.Scene();
+scene.background = new THREE.Color(0x070708);
+scene.fog = new THREE.Fog(0x070708, 6, 14);
+
+var camera = new THREE.PerspectiveCamera(32, window.innerWidth/window.innerHeight, 0.05, 50);
+
+/* ---------------------------------------------------------------- */
+/* DIMENSIONS (real-world mm scaled to 1 unit = 100mm)               */
+/* ---------------------------------------------------------------- */
+var W = 1.80, D = 1.20, H = 0.55;
+var R = 0.085;
+var LIDH = 0.16, BASEH = H - LIDH;
+var TOPY = LIDH/2;                 // local "top surface" offset inside lidGroup
+var BASETOP = BASEH/2;             // local "floor-ish top" offset inside baseGroup (not used much)
+
+function roundedRectShape(w,h,r){
+  var s = new THREE.Shape();
+  var x=-w/2, y=-h/2;
+  s.moveTo(x+r, y);
+  s.lineTo(x+w-r, y);
+  s.quadraticCurveTo(x+w, y, x+w, y+r);
+  s.lineTo(x+w, y+h-r);
+  s.quadraticCurveTo(x+w, y+h, x+w-r, y+h);
+  s.lineTo(x+r, y+h);
+  s.quadraticCurveTo(x, y+h, x, y+h-r);
+  s.lineTo(x, y+r);
+  s.quadraticCurveTo(x, y, x+r, y);
+  return s;
+}
+
+function shellGeometry(depth){
+  var shape = roundedRectShape(W, D, R);
+  var bt = Math.min(0.014, depth*0.16), bs = Math.min(0.016, depth*0.16);
+  var geo = new THREE.ExtrudeGeometry(shape, {depth:depth, bevelEnabled:true, bevelThickness:bt, bevelSize:bs, bevelSegments:5, steps:1});
+  geo.translate(0,0,-depth/2);
+  geo.rotateX(-Math.PI/2);
+  return geo;
+}
+
+function roundRectPath(ctx,x,y,w,h,r){
+  ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y); ctx.quadraticCurveTo(x+w,y,x+w,y+r);
+  ctx.lineTo(x+w,y+h-r); ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h);
+  ctx.lineTo(x+r,y+h); ctx.quadraticCurveTo(x,y+h,x,y+h-r);
+  ctx.lineTo(x,y+r); ctx.quadraticCurveTo(x,y,x+r,y);
+  ctx.closePath();
+}
+
+function makeLabelSprite(text){
+  var c = document.createElement('canvas'); c.width=512; c.height=140;
+  var cx = c.getContext('2d');
+  cx.font = '700 50px Arial';
+  cx.textAlign='center'; cx.textBaseline='middle';
+  roundRectPath(cx,6,18,c.width-12,c.height-36,28);
+  cx.fillStyle='rgba(6,7,8,0.85)'; cx.fill();
+  cx.lineWidth=2.5; cx.strokeStyle='rgba(255,255,255,0.2)'; cx.stroke();
+  cx.fillStyle='#eef0f3';
+  cx.fillText(text.toUpperCase(), c.width/2, c.height/2+2);
+  var tex = new THREE.CanvasTexture(c);
+  tex.encoding = THREE.sRGBEncoding;
+  var mat = new THREE.SpriteMaterial({map:tex, depthTest:false, transparent:true});
+  var spr = new THREE.Sprite(mat);
+  spr.scale.set(0.42, 0.115, 1);
+  return spr;
+}
+
+/* ---------------------------------------------------------------- */
+/* MATERIALS                                                          */
+/* ---------------------------------------------------------------- */
+var bodyMat = new THREE.MeshPhysicalMaterial({
+  color: 0x141416, roughness: 0.55, metalness: 0.35,
+  clearcoat: 0.35, clearcoatRoughness: 0.32
+});
+var trimMat = new THREE.MeshStandardMaterial({ color:0x23262b, roughness:0.4, metalness:0.6 });
+var boltMat = new THREE.MeshStandardMaterial({ color:0x9aa0a6, roughness:0.3, metalness:0.85 });
+
+/* ---------------------------------------------------------------- */
+/* DEVICE GROUP                                                       */
+/* ---------------------------------------------------------------- */
+var device = new THREE.Group();
+
+// ---- BASE SHELL (contains internals) ----
+var baseGroup = new THREE.Group();
+var baseMesh = new THREE.Mesh(shellGeometry(BASEH), bodyMat);
+baseMesh.castShadow = true; baseMesh.receiveShadow = true;
+baseGroup.add(baseMesh);
+baseGroup.position.y = -H/2 + BASEH/2;
+device.add(baseGroup);
+
+// ---- LID (carries graphics, LEDs, screws) ----
+var lidGroup = new THREE.Group();
+var CLOSED_Y = H/2 - LIDH/2;
+lidGroup.position.y = CLOSED_Y;
+var lidMesh = new THREE.Mesh(shellGeometry(LIDH), bodyMat);
+lidMesh.castShadow = true; lidMesh.receiveShadow = true;
+lidGroup.add(lidMesh);
+device.add(lidGroup);
+
+/* ---------------- Canvas texture: the KAVACH logo + top graphics ---------------- */
+var topW = W*0.93, topD = D*0.88;
+var CW = 2048, CH = Math.round(CW*(topD/topW));
+var cv = document.createElement('canvas'); cv.width=CW; cv.height=CH;
+var ctx = cv.getContext('2d');
+var ledScreenPositions = [];
+
+function drawShield(cx, cy, size){
+  var w = size*0.80, h = size;
+  ctx.save();
+  ctx.translate(cx, cy);
+
+  // shield silhouette - crisp armor plate, pointed base
+  ctx.beginPath();
+  ctx.moveTo(-w/2, -h*0.52);
+  ctx.lineTo(w/2, -h*0.52);
+  ctx.lineTo(w/2, h*0.02);
+  ctx.bezierCurveTo(w/2, h*0.30, w*0.30, h*0.42, 0, h*0.55);
+  ctx.bezierCurveTo(-w*0.30, h*0.42, -w/2, h*0.30, -w/2, h*0.02);
+  ctx.closePath();
+
+  var g = ctx.createLinearGradient(-w/2,-h*0.52,w/2,h*0.55);
+  g.addColorStop(0,'#eef0f3'); g.addColorStop(0.45,'#aab0b7'); g.addColorStop(0.55,'#8d9399'); g.addColorStop(1,'#cfd3d8');
+  ctx.fillStyle = g;
+  ctx.fill();
+  ctx.lineWidth = size*0.02;
+  ctx.strokeStyle = 'rgba(0,0,0,0.4)';
+  ctx.stroke();
+
+  // inner bevel ring
+  ctx.save();
+  ctx.clip();
+  ctx.lineWidth = size*0.05;
+  ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+  ctx.beginPath(); ctx.moveTo(-w/2+size*0.03,-h*0.52+size*0.03); ctx.lineTo(w/2-size*0.03,-h*0.52+size*0.03);
+  ctx.stroke();
+  ctx.restore();
+
+  // bold K monogram, dark
+  ctx.fillStyle = '#101113';
+  ctx.font = '800 ' + Math.round(h*0.50) + 'px Arial';
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillText('K', -size*0.03, h*0.06);
+
+  // accent diagonal current/energy bolt slicing through the K, brand red
+  ctx.save();
+  ctx.translate(size*0.02, h*0.03);
+  ctx.rotate(-0.36);
+  ctx.beginPath();
+  ctx.moveTo(-size*0.05, -h*0.28);
+  ctx.lineTo(size*0.07, -h*0.28);
+  ctx.lineTo(-size*0.02, h*0.02);
+  ctx.lineTo(size*0.10, h*0.02);
+  ctx.lineTo(-size*0.16, h*0.34);
+  ctx.lineTo(-size*0.03, h*0.0);
+  ctx.lineTo(-size*0.15, h*0.0);
+  ctx.closePath();
+  ctx.fillStyle = '#c7322a';
+  ctx.fill();
+  ctx.restore();
+
+  ctx.restore();
+}
+
+function drawTop(){
+  ctx.fillStyle = '#131316';
+  ctx.fillRect(0,0,CW,CH);
+
+  ctx.globalAlpha = 0.045;
+  ctx.strokeStyle = '#ffffff';
+  for(var i=0;i<CH;i+=3){ ctx.beginPath(); ctx.moveTo(0,i); ctx.lineTo(CW,i); ctx.lineWidth=1; ctx.stroke(); }
+  ctx.globalAlpha = 1;
+
+  ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(14,14,CW-28,CH-28);
+
+  // ---- logo mark ----
+  var sx = CW*0.145, sy = CH*0.42, sw = CH*0.50;
+  drawShield(sx, sy, sw);
+
+  // ---- wordmark ----
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  var titleX = sx + sw*0.66;
+  ctx.font = '800 ' + Math.round(CH*0.145) + 'px Arial';
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillText('KAVACH', titleX+CH*0.006, sy-CH*0.05+CH*0.006);
+  var grad = ctx.createLinearGradient(titleX, sy-CH*0.12, titleX, sy+CH*0.02);
+  grad.addColorStop(0,'#f6f7f9'); grad.addColorStop(1,'#bdc2c8');
+  ctx.fillStyle = grad;
+  ctx.fillText('KAVACH', titleX, sy-CH*0.05);
+
+  // accent underline
+  var wmWidth = ctx.measureText('KAVACH').width;
+  ctx.fillStyle = '#c7322a';
+  ctx.fillRect(titleX, sy+CH*0.025, wmWidth*0.46, CH*0.012);
+
+  // ---- subtitle ----
+  ctx.font = '600 ' + Math.round(CH*0.038) + 'px Arial';
+  ctx.fillStyle = '#8a9099';
+  ctx.fillText('S M A R T   T R A N S P O R T   B L A C K B O X', titleX, sy+CH*0.105);
+
+  // ---- fine print ----
+  ctx.font = '600 ' + Math.round(CH*0.025) + 'px Arial';
+  ctx.fillStyle = '#52565c';
+  ctx.fillText('AUTOMOTIVE GRADE  ·  IP65  ·  TAMPER-EVIDENT', CW*0.145, CH*0.90);
+
+  // ---- LED row ----
+  var leds = [
+    {label:'POWER', x:CW*0.605},
+    {label:'GPS',   x:CW*0.715},
+    {label:'NET',   x:CW*0.825},
+    {label:'ALERT', x:CW*0.935}
+  ];
+  var ly = CH*0.72, lr = CH*0.05;
+  leds.forEach(function(l){
+    ctx.beginPath();
+    ctx.arc(l.x, ly, lr+CH*0.018, 0, Math.PI*2);
+    ctx.fillStyle = '#070708';
+    ctx.fill();
+    ctx.lineWidth = CH*0.006;
+    ctx.strokeStyle = '#3a3d42';
+    ctx.stroke();
+    ctx.font = '700 ' + Math.round(CH*0.025) + 'px Arial';
+    ctx.fillStyle = '#6d7278';
+    ctx.textAlign = 'center';
+    ctx.fillText(l.label, l.x, ly+lr+CH*0.075);
+  });
+  ctx.textAlign='left';
+
+  ledScreenPositions = leds.map(function(l){ return {x:l.x, y:ly, label:l.label}; });
+}
+drawTop();
+
+var topTex = new THREE.CanvasTexture(cv);
+topTex.encoding = THREE.sRGBEncoding;
+topTex.anisotropy = 8;
+
+var topPlaneGeo = new THREE.PlaneGeometry(topW, topD);
+var topPlaneMat = new THREE.MeshStandardMaterial({ map: topTex, roughness:0.5, metalness:0.15 });
+var topPlane = new THREE.Mesh(topPlaneGeo, topPlaneMat);
+topPlane.rotation.x = -Math.PI/2;
+topPlane.position.y = TOPY + 0.004;
+lidGroup.add(topPlane);
+
+function cvToWorld(px,py){
+  var x = (px/CW - 0.5)*topW;
+  var z = (py/CH - 0.5)*topD;
+  return {x:x, z:z};
+}
+
+// ---- LED lenses placed exactly over the printed sockets ----
+var ledColors = { POWER:0x35d97a, GPS:0x4aa6ff, NET:0xffc23a, ALERT:0xff4136 };
+var ledMeshes = {};
+ledScreenPositions.forEach(function(l){
+  var p = cvToWorld(l.x, l.y);
+  var geo = new THREE.CylinderGeometry(0.018,0.018,0.006,20);
+  var mat = new THREE.MeshStandardMaterial({
+    color:0x050505, emissive:ledColors[l.label]||0xffffff, emissiveIntensity:1.6, roughness:0.3, metalness:0.1
+  });
+  var m = new THREE.Mesh(geo, mat);
+  m.position.set(p.x, TOPY+0.012, p.z);
+  lidGroup.add(m);
+  ledMeshes[l.label] = m;
+
+  var pl = new THREE.PointLight(ledColors[l.label]||0xffffff, 0.12, 0.25);
+  pl.position.set(p.x, TOPY+0.03, p.z);
+  lidGroup.add(pl);
+});
+
+// ---- Tamper-resistant corner screws (hold the lid) ----
+var screwOffX = W/2-0.10, screwOffZ = D/2-0.10;
+[[1,1],[1,-1],[-1,1],[-1,-1]].forEach(function(s){
+  var boss = new THREE.Mesh(new THREE.CylinderGeometry(0.026,0.026,0.01,16), trimMat);
+  boss.position.set(s[0]*screwOffX, TOPY+0.003, s[1]*screwOffZ);
+  lidGroup.add(boss);
+  var head = new THREE.Mesh(new THREE.CylinderGeometry(0.015,0.015,0.012,12), boltMat);
+  head.position.set(s[0]*screwOffX, TOPY+0.009, s[1]*screwOffZ);
+  lidGroup.add(head);
+  var slot = new THREE.Mesh(new THREE.BoxGeometry(0.018,0.003,0.004), new THREE.MeshStandardMaterial({color:0x1a1a1a, roughness:0.6}));
+  slot.position.set(s[0]*screwOffX, TOPY+0.0155, s[1]*screwOffZ);
+  lidGroup.add(slot);
+});
+
+// ---- Sealed harness connector cover (one short end, fixed to base) ----
+var connGroup = new THREE.Group();
+var coverW = D*0.62, coverH = BASEH*0.86;
+var cover = new THREE.Mesh(new THREE.BoxGeometry(coverW, coverH, 0.05), trimMat);
+connGroup.add(cover);
+
+var seal = new THREE.Mesh(new THREE.CylinderGeometry(coverH*0.32, coverH*0.32, 0.018, 24),
+  new THREE.MeshStandardMaterial({color:0x0c0c0d, roughness:0.7, metalness:0.2}));
+seal.rotation.x = Math.PI/2;
+seal.position.z = 0.026;
+connGroup.add(seal);
+
+[[1,1],[1,-1],[-1,1],[-1,-1]].forEach(function(s){
+  var b = new THREE.Mesh(new THREE.CylinderGeometry(0.016,0.016,0.014,12), boltMat);
+  b.rotation.x = Math.PI/2;
+  b.position.set(s[0]*coverW*0.40, s[1]*coverH*0.36, 0.03);
+  connGroup.add(b);
+});
+
+connGroup.rotation.y = Math.PI/2;
+connGroup.position.set(W/2 - 0.001, baseGroup.position.y, 0);
+device.add(connGroup);
+
+/* ---------------------------------------------------------------- */
+/* INTERNAL COMPONENTS (revealed when the lid is opened)             */
+/* ---------------------------------------------------------------- */
+var internalsGroup = new THREE.Group();
+var FLOOR_Y = baseGroup.position.y - BASEH/2 + 0.045; // just above the base floor, world space
+
+var pcbMat = new THREE.MeshStandardMaterial({color:0x2c6b3c, roughness:0.65, metalness:0.15});
+var pcb = new THREE.Mesh(new THREE.BoxGeometry(W*0.86, 0.01, D*0.80), pcbMat);
+pcb.position.y = FLOOR_Y;
+internalsGroup.add(pcb);
+
+function addComponent(opts){
+  var geo = opts.geo;
+  var m = new THREE.Mesh(geo, opts.mat);
+  m.position.set(opts.x, FLOOR_Y + opts.yOff, opts.z);
+  if(opts.rot) m.rotation.copy(opts.rot);
+  internalsGroup.add(m);
+  if(opts.label){
+    var spr = makeLabelSprite(opts.label);
+    spr.position.set(opts.x, FLOOR_Y + opts.yOff + opts.labelLift, opts.z);
+    internalsGroup.add(spr);
+  }
+  return m;
+}
+
+var darkChip = new THREE.MeshStandardMaterial({color:0x1b1c1e, roughness:0.5, metalness:0.3});
+var blueModule = new THREE.MeshStandardMaterial({color:0x202a38, roughness:0.5, metalness:0.35});
+var navyModule = new THREE.MeshStandardMaterial({color:0x232b2f, roughness:0.5, metalness:0.35});
+var beigeMat = new THREE.MeshStandardMaterial({color:0xcdbd8e, roughness:0.6, metalness:0.1});
+var silverMat = new THREE.MeshStandardMaterial({color:0xb9bec4, roughness:0.3, metalness:0.7});
+var goldMat = new THREE.MeshStandardMaterial({color:0xb8973a, roughness:0.3, metalness:0.7});
+
+// Main processing board
+addComponent({geo:new THREE.BoxGeometry(0.80,0.026,0.50), mat:darkChip, x:-0.18, yOff:0.013, z:0.0,
+  label:'Main Processor', labelLift:0.22});
+// small chips on main board
+addComponent({geo:new THREE.BoxGeometry(0.10,0.012,0.10), mat:new THREE.MeshStandardMaterial({color:0x000000, roughness:0.4, metalness:0.5}), x:-0.30, yOff:0.026+0.006, z:0.05});
+addComponent({geo:new THREE.BoxGeometry(0.07,0.01,0.07), mat:new THREE.MeshStandardMaterial({color:0x000000, roughness:0.4, metalness:0.5}), x:-0.05, yOff:0.026+0.005, z:-0.1});
+
+// GPS module + patch antenna
+addComponent({geo:new THREE.BoxGeometry(0.17,0.018,0.15), mat:blueModule, x:0.58, yOff:0.009, z:0.34,
+  label:'GPS Module', labelLift:0.20});
+addComponent({geo:new THREE.BoxGeometry(0.10,0.01,0.10), mat:beigeMat, x:0.58, yOff:0.018+0.005, z:0.34});
+
+// 4G / LTE modem + antenna stub
+addComponent({geo:new THREE.BoxGeometry(0.19,0.018,0.15), mat:navyModule, x:0.58, yOff:0.009, z:-0.34,
+  label:'4G LTE Modem', labelLift:0.20});
+addComponent({geo:new THREE.CylinderGeometry(0.008,0.008,0.12,8), mat:silverMat, x:0.50, yOff:0.018+0.06, z:-0.42});
+
+// eMMC storage
+addComponent({geo:new THREE.BoxGeometry(0.08,0.012,0.08), mat:darkChip, x:-0.62, yOff:0.006, z:0.36,
+  label:'Storage', labelLift:0.16});
+
+// Backup battery (lying flat)
+addComponent({geo:new THREE.CylinderGeometry(0.065,0.065,0.13,24), mat:goldMat, x:-0.62, yOff:0.065, z:-0.32,
+  rot:new THREE.Euler(Math.PI/2,0,0), label:'Backup Battery', labelLift:0.16});
+
+// Power management board (near the harness connector end)
+addComponent({geo:new THREE.BoxGeometry(0.18,0.02,0.34), mat:navyModule, x:0.66, yOff:0.01, z:0.0,
+  label:'Power Mgmt', labelLift:0.20});
+addComponent({geo:new THREE.CylinderGeometry(0.015,0.015,0.03,12), mat:new THREE.MeshStandardMaterial({color:0x111315, roughness:0.4, metalness:0.4}), x:0.70, yOff:0.02+0.015, z:0.10});
+addComponent({geo:new THREE.CylinderGeometry(0.015,0.015,0.03,12), mat:new THREE.MeshStandardMaterial({color:0x111315, roughness:0.4, metalness:0.4}), x:0.70, yOff:0.02+0.015, z:-0.10});
+
+internalsGroup.visible = false;
+device.add(internalsGroup);
+
+device.position.y = 0;
+scene.add(device);
+
+/* ---------------------------------------------------------------- */
+/* STUDIO ENVIRONMENT                                                 */
+/* ---------------------------------------------------------------- */
+var floorGeo = new THREE.CircleGeometry(6, 64);
+var floorMat = new THREE.MeshStandardMaterial({ color:0x080808, roughness:0.25, metalness:0.5 });
+var floor = new THREE.Mesh(floorGeo, floorMat);
+floor.rotation.x = -Math.PI/2;
+floor.receiveShadow = true;
+scene.add(floor);
+
+var pedestal = new THREE.Mesh(new THREE.CylinderGeometry(0.55,0.62,0.12,48),
+  new THREE.MeshStandardMaterial({color:0x0c0c0d, roughness:0.3, metalness:0.4}));
+pedestal.position.y = 0.06;
+pedestal.receiveShadow = true; pedestal.castShadow = true;
+scene.add(pedestal);
+
+var PEDESTAL_TOP = 0.12;
+var STUDIO_DEVICE_Y = PEDESTAL_TOP + H/2 + 0.01;
+
+var key = new THREE.SpotLight(0xfff3e0, 3.2, 12, Math.PI/7, 0.4, 1.2);
+key.position.set(2.4, 3.0, 1.8);
+key.castShadow = true;
+key.shadow.mapSize.set(1024,1024);
+scene.add(key);
+
+var rim = new THREE.SpotLight(0x4f7dff, 2.0, 12, Math.PI/6, 0.5, 1.4);
+rim.position.set(-2.6, 1.6, -2.4);
+scene.add(rim);
+
+var fill = new THREE.HemisphereLight(0x33384a, 0x05050a, 0.45);
+scene.add(fill);
+
+var amb = new THREE.AmbientLight(0xffffff, 0.06);
+scene.add(amb);
+
+/* ---------------------------------------------------------------- */
+/* CABIN INSTALLATION CONTEXT                                        */
+/* ---------------------------------------------------------------- */
+var cabinGroup = new THREE.Group();
+cabinGroup.visible = false;
+
+var dashMat = new THREE.MeshStandardMaterial({color:0x2b2722, roughness:0.85, metalness:0.05});
+var dash = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.5, 1.0), dashMat);
+dash.position.set(0, 0.95, -0.7);
+dash.rotation.x = -0.06;
+dash.castShadow = true; dash.receiveShadow = true;
+cabinGroup.add(dash);
+
+var dashFace = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.36, 0.06), new THREE.MeshStandardMaterial({color:0x1c1a17, roughness:0.7}));
+dashFace.position.set(0, 0.78, -0.18);
+dashFace.rotation.x = 0.35;
+cabinGroup.add(dashFace);
+
+var wheelGroup = new THREE.Group();
+var ring = new THREE.Mesh(new THREE.TorusGeometry(0.42,0.045,16,40), new THREE.MeshStandardMaterial({color:0x141414, roughness:0.6, metalness:0.3}));
+wheelGroup.add(ring);
+for(var i=0;i<3;i++){
+  var spoke = new THREE.Mesh(new THREE.CylinderGeometry(0.025,0.025,0.4,8), new THREE.MeshStandardMaterial({color:0x1a1a1a, roughness:0.5, metalness:0.4}));
+  spoke.rotation.z = (Math.PI*2/3)*i;
+  spoke.position.x = Math.sin((Math.PI*2/3)*i)*0.16;
+  spoke.position.y = Math.cos((Math.PI*2/3)*i)*0.16;
+  wheelGroup.add(spoke);
+}
+wheelGroup.position.set(-1.05, 0.55, 0.55);
+wheelGroup.rotation.x = -0.55;
+cabinGroup.add(wheelGroup);
+
+var pillar = new THREE.Mesh(new THREE.BoxGeometry(0.18,2.2,0.3), new THREE.MeshStandardMaterial({color:0x1d1b19, roughness:0.9}));
+pillar.position.set(-1.85, 0.4, -1.0);
+pillar.rotation.z = 0.18;
+cabinGroup.add(pillar);
+
+var glass = new THREE.Mesh(new THREE.PlaneGeometry(3.4,1.6), new THREE.MeshStandardMaterial({color:0x6fa8ff, transparent:true, opacity:0.06, roughness:0.1, metalness:0}));
+glass.position.set(0, 1.55, -1.65);
+glass.rotation.x = 0.35;
+cabinGroup.add(glass);
+
+var bracketMat = new THREE.MeshStandardMaterial({color:0x55585d, roughness:0.4, metalness:0.7});
+var bracketGroup = new THREE.Group();
+var armA = new THREE.Mesh(new THREE.BoxGeometry(0.05,0.22,0.05), bracketMat);
+armA.position.set(-W/2+0.06, 0.11, 0);
+bracketGroup.add(armA);
+var armB = new THREE.Mesh(new THREE.BoxGeometry(0.05,0.22,0.05), bracketMat);
+armB.position.set(W/2-0.06, 0.11, 0);
+bracketGroup.add(armB);
+var plate = new THREE.Mesh(new THREE.BoxGeometry(W*0.9,0.03,D*0.7), bracketMat);
+plate.position.set(0, 0.21, 0);
+bracketGroup.add(plate);
+cabinGroup.add(bracketGroup);
+
+scene.add(cabinGroup);
+
+var CABIN_DASH_UNDER = new THREE.Vector3(0.55, 0.62, -0.35);
+bracketGroup.position.copy(CABIN_DASH_UNDER).add(new THREE.Vector3(0,-H/2-0.04,0));
+
+/* ---------------------------------------------------------------- */
+/* MODE STATE / CAMERA ORBIT / LID ANIMATION                         */
+/* ---------------------------------------------------------------- */
+var mode = 'studio';
+var orbit = { theta: 0.68, phi: 1.02 };
+var radius = 3.0, fromRadius = 3.0, toRadius = 3.0;
+var transitionT = 1;
+var lidOpenT = 0;
+
+var studioTarget = new THREE.Vector3(0, STUDIO_DEVICE_Y, 0);
+var openTarget   = new THREE.Vector3(0, STUDIO_DEVICE_Y+0.05, 0);
+var cabinTarget  = new THREE.Vector3(CABIN_DASH_UNDER.x, CABIN_DASH_UNDER.y, CABIN_DASH_UNDER.z);
+var currentTarget = studioTarget.clone();
+var fromTarget = studioTarget.clone(), toTarget = studioTarget.clone();
+
+var studioDevicePos = new THREE.Vector3(0, STUDIO_DEVICE_Y, 0);
+var cabinDevicePos = CABIN_DASH_UNDER.clone();
+device.position.copy(studioDevicePos);
+var fromDevicePos = studioDevicePos.clone(), toDevicePos = studioDevicePos.clone();
+
+function easeInOutCubic(t){ return t<0.5 ? 4*t*t*t : 1-Math.pow(-2*t+2,3)/2; }
+
+var btnStudio = document.getElementById('btnStudio');
+var btnOpen = document.getElementById('btnOpen');
+var btnCabin = document.getElementById('btnCabin');
+var modeLabel = document.getElementById('modeLabel');
+
+function setMode(m){
+  if(m===mode) return;
+  mode = m;
+  btnStudio.classList.toggle('active', m==='studio');
+  btnOpen.classList.toggle('active', m==='open');
+  btnCabin.classList.toggle('active', m==='cabin');
+  modeLabel.textContent = m==='studio' ? 'STUDIO PRESENTATION' : (m==='open' ? 'INTERNAL COMPONENT LAYOUT' : 'CABIN INSTALLATION CONCEPT');
+
+  pedestal.visible = (m!=='cabin');
+  floor.visible = (m!=='cabin');
+  cabinGroup.visible = (m==='cabin');
+  scene.fog.color.set(m==='cabin'?0x0c0a08:0x070708);
+
+  fromTarget.copy(currentTarget);
+  toTarget.copy(m==='cabin'?cabinTarget:(m==='open'?openTarget:studioTarget));
+  fromDevicePos.copy(device.position);
+  toDevicePos.copy(m==='cabin'?cabinDevicePos:studioDevicePos);
+  fromRadius = radius;
+  toRadius = m==='cabin' ? 1.65 : (m==='open' ? 1.5 : 3.0);
+  transitionT = 0;
+
+  if(m==='open') orbit.phi = 0.62;
+  else if(m==='studio') orbit.phi = 1.02;
+  else orbit.phi = 1.0;
+}
+btnStudio.addEventListener('click', function(){ setMode('studio'); });
+btnOpen.addEventListener('click', function(){ setMode('open'); });
+btnCabin.addEventListener('click', function(){ setMode('cabin'); });
+
+/* ---- pointer drag orbit + pinch zoom (unified for mouse & touch) ---- */
+var pointers = {};
+var dragging = false, lastX = 0, lastY = 0;
+var pinching = false, pinchDist = 0;
+
+function pointerCount(){ return Object.keys(pointers).length; }
+function twoIds(){ return Object.keys(pointers); }
+function dist2(a,b){ var dx=a.x-b.x, dy=a.y-b.y; return Math.sqrt(dx*dx+dy*dy); }
+
+canvas.addEventListener('pointerdown', function(e){
+  if(canvas.setPointerCapture){ try{ canvas.setPointerCapture(e.pointerId); }catch(err){} }
+  pointers[e.pointerId] = {x:e.clientX, y:e.clientY};
+  var n = pointerCount();
+  if(n === 1){
+    dragging = true; pinching = false;
+    lastX = e.clientX; lastY = e.clientY;
+  } else if(n === 2){
+    dragging = false; pinching = true;
+    var ids = twoIds();
+    pinchDist = dist2(pointers[ids[0]], pointers[ids[1]]);
+  }
+});
+
+window.addEventListener('pointermove', function(e){
+  if(!(e.pointerId in pointers)) return;
+  pointers[e.pointerId] = {x:e.clientX, y:e.clientY};
+  var n = pointerCount();
+
+  if(n === 2 && pinching){
+    var ids = twoIds();
+    var d = dist2(pointers[ids[0]], pointers[ids[1]]);
+    if(pinchDist > 0){
+      var scale = pinchDist / d;
+      radius *= scale;
+      radius = Math.max(0.6, Math.min(6.0, radius));
+      fromRadius = radius; toRadius = radius; transitionT = 1;
+    }
+    pinchDist = d;
+  } else if(n === 1 && dragging){
+    var dx = e.clientX - lastX, dy = e.clientY - lastY;
+    lastX = e.clientX; lastY = e.clientY;
+    orbit.theta -= dx * 0.0055;
+    orbit.phi   -= dy * 0.0045;
+    orbit.phi = Math.max(0.25, Math.min(1.45, orbit.phi));
+  }
+});
+
+function releasePointer(e){
+  delete pointers[e.pointerId];
+  var n = pointerCount();
+  if(n === 0){ dragging = false; pinching = false; }
+  else if(n === 1){
+    pinching = false; dragging = true;
+    var ids = twoIds();
+    lastX = pointers[ids[0]].x; lastY = pointers[ids[0]].y;
+  }
+}
+window.addEventListener('pointerup', releasePointer);
+window.addEventListener('pointercancel', releasePointer);
+
+canvas.addEventListener('wheel', function(e){
+  e.preventDefault();
+  radius *= (1 + e.deltaY*0.001);
+  radius = Math.max(0.6, Math.min(6.0, radius));
+  fromRadius = radius; toRadius = radius; transitionT = 1;
+}, {passive:false});
+
+/* ---------------------------------------------------------------- */
+/* RESIZE                                                             */
+/* ---------------------------------------------------------------- */
+function resize(){
+  var w = window.innerWidth, h = window.innerHeight;
+  camera.aspect = w/h; camera.updateProjectionMatrix();
+  renderer.setSize(w,h);
+}
+window.addEventListener('resize', resize);
+resize();
+
+/* ---------------------------------------------------------------- */
+/* RENDER LOOP                                                        */
+/* ---------------------------------------------------------------- */
+var clock = new THREE.Clock();
+document.getElementById('loading').style.display='none';
+
+function animate(){
+  requestAnimationFrame(animate);
+  var dt = Math.min(clock.getDelta(), 0.05);
+  var t = performance.now()*0.001;
+
+  if(transitionT < 1){
+    transitionT = Math.min(1, transitionT + dt/1.1);
+    var ease = easeInOutCubic(transitionT);
+    currentTarget.lerpVectors(fromTarget, toTarget, ease);
+    device.position.lerpVectors(fromDevicePos, toDevicePos, ease);
+    radius = fromRadius + (toRadius-fromRadius)*ease;
+  }
+
+  // lid open / close animation
+  var lidTarget = (mode==='open') ? 1 : 0;
+  lidOpenT += (lidTarget - lidOpenT) * Math.min(1, dt*4.5);
+  lidGroup.position.y = CLOSED_Y + lidOpenT*0.5;
+  lidGroup.rotation.x = lidOpenT*0.28;
+  lidGroup.rotation.z = lidOpenT*0.06;
+  internalsGroup.visible = lidOpenT > 0.04;
+
+  var cx = currentTarget.x + radius*Math.sin(orbit.phi)*Math.sin(orbit.theta);
+  var cy = currentTarget.y + radius*Math.cos(orbit.phi);
+  var cz = currentTarget.z + radius*Math.sin(orbit.phi)*Math.cos(orbit.theta);
+  camera.position.set(cx,cy,cz);
+  camera.lookAt(currentTarget);
+
+  if(ledMeshes.POWER) ledMeshes.POWER.material.emissiveIntensity = 1.6;
+  if(ledMeshes.GPS) ledMeshes.GPS.material.emissiveIntensity = 1.2 + Math.sin(t*1.6)*0.5;
+  if(ledMeshes.NET) ledMeshes.NET.material.emissiveIntensity = 1.4 + Math.sin(t*3.1)*0.4;
+  if(ledMeshes.ALERT) ledMeshes.ALERT.material.emissiveIntensity = 0.4 + (Math.sin(t*5)>0.6 ? 1.6 : 0);
+
+  renderer.render(scene, camera);
+}
+animate();
+
+})();
+</script>
+</body>
+</html>
